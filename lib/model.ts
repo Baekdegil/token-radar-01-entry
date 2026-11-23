@@ -1,0 +1,620 @@
+// Token launch radar model for token-radar-01 (Node 22, standard library only).
+//
+// Implied value is measured from the snapshot itself, never asserted:
+//
+//   implied = round( tvl_usd x peerMultiple(category) x growthAdj x maturityAdj )
+//
+// peerMultiple comes from the snapshot's own tokenised peers (mcap_usd > 0):
+// each category's median mcap/TVL, shrunk toward the global median with
+// weight K = 5 and clamped to [0.03, 1.20]. A category with one peer keeps
+// mostly the global median; a category with fifteen keeps mostly its own.
+// growthAdj scores seven-day growth relative to the whole field's median
+// (the snapshot week was a drawdown, so falling less than the field is
+// outperformance), clamped so a launch spike cannot dominate.
+// maturityAdj rewards time run with no token on record, capped at four years.
+//
+// The board holds every watchlist protocol plus the highest-scored early
+// protocols below the watchlist floor. Live-token protocols never enter the
+// ranked board; the dashboard shows them apart with their market caps.
+
+export interface SnapshotProtocol {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+}
+
+export interface Snapshot {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  protocols: SnapshotProtocol[];
+  watchlist: string[];
+}
+
+export interface CategoryCalibration {
+  category: string;
+  peers: number;
+  median_ratio: number;
+  multiple: number;
+}
+
+export interface Calibration {
+  global_median: number;
+  peer_count: number;
+  median_change_7d: number;
+  categories: CategoryCalibration[];
+  byCategory: Map<string, CategoryCalibration>;
+}
+
+export interface BoardRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+  token_status: 'pre-token';
+  on_watchlist: boolean;
+  age_days: number | null;
+  implied_value_usd: number;
+  model: {
+    peer_multiple: number;
+    peer_count: number;
+    peer_median_ratio: number | null;
+    growth_relative_pct: number;
+    growth_adj: number;
+    maturity_adj: number;
+    age_days: number | null;
+    age_unknown: boolean;
+    change_missing: boolean;
+  };
+  farm_steps: string[];
+}
+
+export interface RadarRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  listed_at: string | null;
+  age_days: number | null;
+  implied_value_usd: number;
+  on_watchlist: boolean;
+  peer_multiple: number;
+  peer_count: number;
+  peer_median_ratio: number | null;
+  growth_relative_pct: number;
+  growth_adj: number;
+  maturity_adj: number;
+  age_unknown: boolean;
+  change_missing: boolean;
+}
+
+export interface LiveRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  mcap_usd: number | null;
+  change_7d: number | null;
+}
+
+export interface RadarData {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  model_version: string;
+  shrinkage_k: number;
+  global_median_ratio: number;
+  peer_count: number;
+  median_change_7d: number;
+  watchlist_size: number;
+  board_size: number;
+  early_size: number;
+  live_size: number;
+  calibration: CategoryCalibration[];
+  rows: RadarRow[];
+  live: LiveRow[];
+}
+
+export class SnapshotError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SnapshotError';
+  }
+}
+
+export const MODEL_VERSION = 'peer-calibrated-1';
+export const SHRINKAGE_K = 5;
+/** Cap on board rows: every watchlist protocol plus early rows by implied value.
+ *  On this snapshot 158 early protocols pass the house-rule mirror below, so
+ *  the board holds 198 rows; the cap binds only on a larger snapshot. */
+export const BOARD_ROWS = 300;
+export const LIVE_ROWS = 24;
+
+const DAY_MS = 86_400_000;
+const MULTIPLE_MIN = 0.03;
+const MULTIPLE_MAX = 1.2;
+const UNKNOWN_AGE_DAYS = 365;
+const MATURITY_CAP_DAYS = 1460;
+
+function round4(n: number): number {
+  return Math.round(n * 1e4) / 1e4;
+}
+
+export function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+export function ageDays(asOf: string, listedAt: string | null): number | null {
+  if (listedAt === null) return null;
+  const a = Date.parse(asOf + 'T00:00:00Z');
+  const b = Date.parse(listedAt + 'T00:00:00Z');
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.max(0, Math.floor((a - b) / DAY_MS));
+}
+
+export function calibrate(snapshot: Snapshot): Calibration {
+  const peers = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
+  );
+  const globalMedian = median(peers.map((p) => p.mcap_usd! / p.tvl_usd));
+  const grouped = new Map<string, number[]>();
+  for (const p of peers) {
+    if (p.category === null) continue;
+    const list = grouped.get(p.category) ?? [];
+    list.push(p.mcap_usd! / p.tvl_usd);
+    grouped.set(p.category, list);
+  }
+  const categories: CategoryCalibration[] = [];
+  const byCategory = new Map<string, CategoryCalibration>();
+  for (const [category, ratios] of grouped) {
+    const med = median(ratios);
+    const shrunk = (ratios.length * med + SHRINKAGE_K * globalMedian) / (ratios.length + SHRINKAGE_K);
+    const entry: CategoryCalibration = {
+      category,
+      peers: ratios.length,
+      median_ratio: round4(med),
+      multiple: round4(Math.min(MULTIPLE_MAX, Math.max(MULTIPLE_MIN, shrunk))),
+    };
+    categories.push(entry);
+    byCategory.set(category, entry);
+  }
+  categories.sort((a, b) => b.peers - a.peers || (a.category < b.category ? -1 : 1));
+  const changes = snapshot.protocols
+    .map((p) => p.change_7d)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  return {
+    global_median: round4(globalMedian),
+    peer_count: peers.length,
+    median_change_7d: round4(median(changes)),
+    categories,
+    byCategory,
+  };
+}
+
+export interface Score {
+  implied: number;
+  peerMultiple: number;
+  peerCount: number;
+  peerMedian: number | null;
+  growthRelative: number;
+  growthAdj: number;
+  maturityAdj: number;
+  age: number | null;
+  ageUnknown: boolean;
+  changeMissing: boolean;
+}
+
+export function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, calib: Calibration): Score {
+  const cat = p.category === null ? undefined : calib.byCategory.get(p.category);
+  const peerMultiple = cat === undefined ? calib.global_median : cat.multiple;
+  const peerCount = cat === undefined ? 0 : cat.peers;
+  const peerMedian = cat === undefined ? null : cat.median_ratio;
+  const changeMissing = p.change_7d === null;
+  const rawRelative = changeMissing ? 0 : p.change_7d! - calib.median_change_7d;
+  const growthRelative = Math.min(60, Math.max(-40, rawRelative));
+  const growthAdj = 1 + (growthRelative / 100) * 0.6;
+  const age = ageDays(snapshot.as_of, p.listed_at);
+  const ageUnknown = age === null;
+  const ageForModel = age ?? UNKNOWN_AGE_DAYS;
+  const maturityAdj = 0.55 + 0.45 * (Math.min(ageForModel, MATURITY_CAP_DAYS) / MATURITY_CAP_DAYS);
+  const implied = Math.max(1, Math.round(p.tvl_usd * peerMultiple * growthAdj * maturityAdj));
+  return {
+    implied,
+    peerMultiple,
+    peerCount,
+    peerMedian,
+    growthRelative: round4(growthRelative),
+    growthAdj: round4(growthAdj),
+    maturityAdj: round4(maturityAdj),
+    age,
+    ageUnknown,
+    changeMissing,
+  };
+}
+
+export function isPreToken(p: SnapshotProtocol): boolean {
+  return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
+}
+
+const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+const EXCHANGE_START = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
+const EXCLUDED_CATEGORIES = new Set([
+  'Bridge',
+  'Canonical Bridge',
+  'Liquid Staking',
+  'Liquid Restaking',
+  'Restaked BTC',
+  'CEX',
+]);
+
+export function isEarlyCandidate(p: SnapshotProtocol): boolean {
+  if (!isPreToken(p)) return false;
+  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
+  if (VERSIONED.test(p.name)) return false;
+  if (WRAPPED_WORD.test(p.name)) return false;
+  if (EXCHANGE_START.test(p.name)) return false;
+  return true;
+}
+
+export interface FarmStep {
+  text: string;
+  cost: string;
+  time: string;
+}
+
+export function stepText(step: FarmStep): string {
+  let s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
+  if (s.length > 600) s = s.slice(0, 596) + '...';
+  if (s.length < 20) s = s + ' Hold the position and check the protocol page.';
+  return s;
+}
+
+function firstChain(p: SnapshotProtocol): string {
+  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+}
+
+function capitalFor(p: SnapshotProtocol): number {
+  if (p.tvl_usd >= 1_000_000_000) return 250;
+  if (p.tvl_usd >= 100_000_000) return 150;
+  if (p.tvl_usd >= 20_000_000) return 100;
+  return 50;
+}
+
+function holdDaysFor(age: number | null): number {
+  if (age === null) return 30;
+  if (age < 180) return 60;
+  if (age < 365) return 45;
+  return 30;
+}
+
+const L2_CHAINS = new Set([
+  'Base', 'Arbitrum', 'Optimism', 'Polygon', 'Linea', 'Scroll', 'Blast',
+  'Mantle', 'zkSync Era', 'Starknet', 'Ink', 'Unichain', 'Katana', 'Sonic',
+  'Berachain', 'Monad', 'Hyperliquid L1', 'Plasma', 'Flare', 'Sei',
+]);
+
+function gasFor(chain: string): string {
+  if (chain === 'Ethereum') return 'about $8-15 of gas';
+  if (chain === 'Solana') return 'about $0.01 of gas';
+  if (chain === 'Bitcoin') return 'about $2-5 of network fees';
+  if (L2_CHAINS.has(chain)) return 'about $0.30-1 of gas';
+  return 'about $1-3 of gas';
+}
+
+function categoryActions(p: SnapshotProtocol, capital: number, chain: string): FarmStep[] {
+  const c = (p.category ?? '').toLowerCase();
+  const name = p.name;
+  const gas = gasFor(chain);
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
+    return [
+      { text: 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the supply position open.', cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up' },
+      { text: 'Borrow a small amount against the supply on ' + name + ', repay it the same week, and repeat once so both sides of the market show activity.', cost: gas + ' per borrow and repay', time: '10 minutes each time' },
+    ];
+  }
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm') || c.includes('liquidity')) {
+    return [
+      { text: 'Add $' + capital + ' of liquidity to the deepest pool on ' + name + ' on ' + chain + ' and keep the LP position open.', cost: '$' + capital + ' of capital and ' + gas, time: '20 minutes to set up' },
+      { text: 'Stake the LP token in the ' + name + ' farm if one is offered, and make one small swap each week so usage is recorded across snapshots.', cost: gas + ' per stake and swap', time: '10 minutes a week' },
+    ];
+  }
+  if (c.includes('curator') || c.includes('allocator')) {
+    return [
+      { text: 'Deposit $' + capital + ' into the largest ' + name + ' vault on ' + chain + ' and keep the vault shares in the same wallet.', cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up' },
+      { text: 'Add a second smaller deposit to the same ' + name + ' vault in a later week so the wallet shows activity in more than one snapshot.', cost: 'a second deposit of $25-50 and ' + gas, time: '10 minutes' },
+    ];
+  }
+  if (c.includes('rwa')) {
+    return [
+      { text: 'Mint or buy $' + capital + ' of the ' + name + ' yield asset on ' + chain + ' and hold it through one full distribution cycle.', cost: '$' + capital + ' of capital and ' + gas, time: '20 minutes to set up' },
+      { text: 'Reinvest the first yield payment from ' + name + ' back into the same asset once, rather than withdrawing it immediately.', cost: gas + ' to reinvest', time: '10 minutes' },
+    ];
+  }
+  if (c.includes('basis')) {
+    return [
+      { text: 'Deposit $' + capital + ' of margin on ' + name + ' on ' + chain + ' and open the delta-neutral position the protocol offers.', cost: '$' + capital + ' of margin and ' + gas, time: '20 minutes to set up' },
+      { text: 'Keep the ' + name + ' position funded and top up margin if it thins, checking the position once a week.', cost: 'top-ups only if margin falls, plus ' + gas, time: '10 minutes a week' },
+    ];
+  }
+  if (c.includes('restak') || c.includes('staking pool') || c.includes('staking')) {
+    return [
+      { text: 'Stake $' + capital + ' of the chain asset through ' + name + ' on ' + chain + ' and keep the receipt token in the farming wallet.', cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up' },
+      { text: 'Delegate or restake the position to an operator on ' + name + ', then claim and restake rewards once instead of withdrawing them.', cost: gas + ' per delegation and claim', time: '10 minutes each time' },
+    ];
+  }
+  if (c.includes('derivative') || c.includes('perpetual') || c.includes('option')) {
+    return [
+      { text: 'Fund $' + capital + ' of margin on ' + name + ' on ' + chain + ' and open one small hedged position.', cost: '$' + capital + ' of margin and ' + gas, time: '20 minutes to set up' },
+      { text: 'Close and reopen the ' + name + ' position once in a later week so the wallet shows both volume and repeated activity.', cost: gas + ' per close and reopen', time: '10 minutes each time' },
+    ];
+  }
+  if (c.includes('bridge')) {
+    return [
+      { text: 'Bridge $' + capital + ' through ' + name + ' to ' + chain + ' and use the bridged funds in one application on the destination chain.', cost: '$' + capital + ' bridged and ' + gas, time: '20 minutes including confirmation' },
+      { text: 'Bridge a second smaller amount through ' + name + ' a week later; do not round-trip the same funds on the same day.', cost: 'a second transfer of $25-50 and ' + gas, time: '15 minutes' },
+    ];
+  }
+  if (c === 'chain') {
+    return [
+      { text: 'Bridge the gas token into ' + name + ' and make a first transaction on ' + chain + ' from the farming wallet.', cost: '$' + capital + ' of gas token and ' + gas, time: '20 minutes to set up' },
+      { text: 'Stake or delegate on ' + name + ' if the chain offers it, and make at least one transaction on-chain each week.', cost: gas + ' per transaction', time: '10 minutes a week' },
+    ];
+  }
+  if (c.includes('payment')) {
+    return [
+      { text: 'Fund a payment account on ' + name + ' on ' + chain + ' with $' + capital + ' and complete the first payment from the farming wallet.', cost: '$' + capital + ' funded and ' + gas, time: '15 minutes to set up' },
+      { text: 'Make several small payments through ' + name + ' across different weeks rather than one large payment on a single day.', cost: gas + ' per payment', time: '5 minutes per payment' },
+    ];
+  }
+  if (c.includes('insurance')) {
+    return [
+      { text: 'Buy one small cover policy of about $' + capital + ' from ' + name + ' on ' + chain + ' and keep the policy active.', cost: 'the policy premium and ' + gas, time: '15 minutes to set up' },
+      { text: 'Renew the ' + name + ' policy or buy a second small policy in a later week so cover is continuous across snapshots.', cost: 'a second premium and ' + gas, time: '10 minutes' },
+    ];
+  }
+  return [
+    { text: 'Deposit or mint $' + capital + ' of the core asset through ' + name + ' on ' + chain + ' and keep the position open.', cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up' },
+    { text: 'Use the deposited asset in the main ' + name + ' flow once each week, such as a stake, a vote or a second deposit.', cost: gas + ' per weekly action', time: '10 minutes a week' },
+  ];
+}
+
+export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+  const chain = firstChain(p);
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const actions = categoryActions(p, capital, chain);
+  return [
+    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline and never share it.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
+    actions[0]!,
+    actions[1]!,
+    { text: 'Make one qualifying action each week on ' + p.name + ', such as a deposit, a borrow, a swap or a vote, from the same wallet.', cost: gasFor(chain) + ' a week', time: '10 minutes a week' },
+    { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot before withdrawing.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
+    { text: 'Before you withdraw, open the protocol points or rewards page and claim only from the link the protocol itself publishes; never pay to claim.', cost: 'no fee to check', time: '10 minutes' },
+    { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it cleanly.', cost: 'nothing but the log', time: '5 minutes' },
+  ];
+}
+
+export function buildBoard(snapshot: Snapshot, calib: Calibration): BoardRow[] {
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const watchlistSet = new Set(snapshot.watchlist);
+  const scoredAll = snapshot.protocols.map((p) => ({ p, score: scoreProtocol(p, snapshot, calib) }));
+  const scoreBySlug = new Map(scoredAll.map((s) => [s.p.slug, s.score]));
+  const chosen = new Map<string, SnapshotProtocol>();
+  for (const slug of snapshot.watchlist) {
+    const p = index.get(slug);
+    if (p !== undefined) chosen.set(slug, p);
+  }
+  const earlyPool = scoredAll
+    .filter((s) => !chosen.has(s.p.slug) && isEarlyCandidate(s.p))
+    .sort((a, b) => b.score.implied - a.score.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
+  for (const s of earlyPool) {
+    if (chosen.size >= BOARD_ROWS) break;
+    chosen.set(s.p.slug, s.p);
+  }
+  const scored = [...chosen.values()].map((p) => ({ p, score: scoreBySlug.get(p.slug)! }));
+  scored.sort((a, b) => b.score.implied - a.score.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
+  return scored.map((s, i) => ({
+    rank: i + 1,
+    slug: s.p.slug,
+    name: s.p.name,
+    category: s.p.category,
+    chains: s.p.chains,
+    tvl_usd: s.p.tvl_usd,
+    change_7d: s.p.change_7d,
+    mcap_usd: s.p.mcap_usd,
+    listed_at: s.p.listed_at,
+    gecko_id: s.p.gecko_id,
+    symbol: s.p.symbol,
+    token_status: 'pre-token' as const,
+    on_watchlist: watchlistSet.has(s.p.slug),
+    age_days: s.score.age,
+    implied_value_usd: s.score.implied,
+    model: {
+      peer_multiple: s.score.peerMultiple,
+      peer_count: s.score.peerCount,
+      peer_median_ratio: s.score.peerMedian,
+      growth_relative_pct: s.score.growthRelative,
+      growth_adj: s.score.growthAdj,
+      maturity_adj: s.score.maturityAdj,
+      age_days: s.score.age,
+      age_unknown: s.score.ageUnknown,
+      change_missing: s.score.changeMissing,
+    },
+    farm_steps: farmSteps(s.p, s.score.age).map(stepText),
+  }));
+}
+
+export function liveRows(snapshot: Snapshot): LiveRow[] {
+  return snapshot.protocols
+    .filter((p) => !isPreToken(p) && p.category !== 'CEX')
+    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+    .slice(0, LIVE_ROWS)
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      chains: p.chains,
+      tvl_usd: p.tvl_usd,
+      mcap_usd: p.mcap_usd,
+      change_7d: p.change_7d,
+    }));
+}
+
+export function radarRow(row: BoardRow): RadarRow {
+  return {
+    rank: row.rank,
+    slug: row.slug,
+    name: row.name,
+    category: row.category,
+    chains: row.chains,
+    tvl_usd: row.tvl_usd,
+    change_7d: row.change_7d,
+    listed_at: row.listed_at,
+    age_days: row.age_days,
+    implied_value_usd: row.implied_value_usd,
+    on_watchlist: row.on_watchlist,
+    peer_multiple: row.model.peer_multiple,
+    peer_count: row.model.peer_count,
+    peer_median_ratio: row.model.peer_median_ratio,
+    growth_relative_pct: row.model.growth_relative_pct,
+    growth_adj: row.model.growth_adj,
+    maturity_adj: row.model.maturity_adj,
+    age_unknown: row.model.age_unknown,
+    change_missing: row.model.change_missing,
+  };
+}
+
+export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
+  const calib = calibrate(snapshot);
+  const board = buildBoard(snapshot, calib);
+  const live = liveRows(snapshot);
+  const early = board.filter((r) => !r.on_watchlist).length;
+  const radar: RadarData = {
+    as_of: snapshot.as_of,
+    source: snapshot.source,
+    floor_usd: snapshot.floor_usd,
+    model_version: MODEL_VERSION,
+    shrinkage_k: SHRINKAGE_K,
+    global_median_ratio: calib.global_median,
+    peer_count: calib.peer_count,
+    median_change_7d: calib.median_change_7d,
+    watchlist_size: snapshot.watchlist.length,
+    board_size: board.length,
+    early_size: early,
+    live_size: live.length,
+    calibration: calib.categories,
+    rows: board.map(radarRow),
+    live,
+  };
+  return { board, radar };
+}
+
+export function parseSnapshot(text: string): Snapshot {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new SnapshotError('snapshot.json is not JSON');
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new SnapshotError('snapshot.json is not a JSON object');
+  }
+  const o = raw as Record<string, unknown>;
+  if (typeof o.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.as_of)) {
+    throw new SnapshotError('snapshot.json has no as_of date');
+  }
+  if (typeof o.source !== 'string') throw new SnapshotError('snapshot.json has no source');
+  if (typeof o.floor_usd !== 'number' || !Number.isSafeInteger(o.floor_usd) || o.floor_usd <= 0) {
+    throw new SnapshotError('snapshot.json has no floor_usd');
+  }
+  if (!Array.isArray(o.protocols)) throw new SnapshotError('snapshot.json has no protocols array');
+  if (!Array.isArray(o.watchlist) || o.watchlist.some((s) => typeof s !== 'string')) {
+    throw new SnapshotError('snapshot.json has no watchlist of slugs');
+  }
+  const protocols = o.protocols.map((v, i) => {
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+      throw new SnapshotError('snapshot.json protocol ' + i + ' is not an object');
+    }
+    const p = v as Record<string, unknown>;
+    if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd)) {
+      throw new SnapshotError('snapshot.json protocol ' + i + ' lacks a slug, a name or a TVL');
+    }
+    return {
+      slug: p.slug,
+      name: p.name,
+      category: typeof p.category === 'string' ? p.category : null,
+      chains: Array.isArray(p.chains) ? p.chains.filter((c): c is string => typeof c === 'string') : [],
+      tvl_usd: p.tvl_usd,
+      change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
+      mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
+      listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
+      gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
+      symbol: typeof p.symbol === 'string' ? p.symbol : null,
+    };
+  });
+  return {
+    as_of: o.as_of,
+    source: o.source,
+    floor_usd: o.floor_usd,
+    protocols,
+    watchlist: o.watchlist as string[],
+  };
+}
+
+export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
+  const slugs = new Set(board.map((r) => r.slug));
+  const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
+  if (missing.length > 0) {
+    return 'the board misses ' + missing.length + ' watchlist slugs: ' + missing.slice(0, 5).join(', ');
+  }
+  const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
+  for (let i = 0; i < ranks.length; i++) {
+    if (ranks[i] !== i + 1) return 'rank ' + (i + 1) + ' is ' + ranks[i];
+  }
+  for (let i = 1; i < board.length; i++) {
+    if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) {
+      return 'row ' + (i + 1) + ' outranks row ' + i + ' on implied value';
+    }
+  }
+  if (board.length >= 2 && board[0]!.implied_value_usd === board[board.length - 1]!.implied_value_usd) {
+    return 'all rows share the same implied value: a board that ranks nothing by value is not a ranking';
+  }
+  for (const r of board) {
+    if (r.farm_steps.length < 3 || r.farm_steps.length > 12) {
+      return r.slug + ' has ' + r.farm_steps.length + ' farm steps';
+    }
+    for (const s of r.farm_steps) {
+      if (s.length < 20 || s.length > 600) return r.slug + ' has a farm step of ' + s.length + ' characters';
+    }
+    if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) {
+      return r.slug + ' has implied value ' + r.implied_value_usd;
+    }
+  }
+  return null;
+}
+
+export function dataScript(radar: RadarData): string {
+  return 'window.RADAR=' + JSON.stringify(radar) + ';\n';
+}
