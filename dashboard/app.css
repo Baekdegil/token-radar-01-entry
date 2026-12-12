@@ -184,3 +184,29 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--signal) 10
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
+
+/* v3 evidence-first cover */
+.cover { padding: 26px 0 4px; }
+.cover h1 { font-size: 46px; line-height: 1.05; font-weight: 700; }
+.cover h1 em { color: var(--signal); font-style: normal; }
+.cover-sub { color: var(--muted); font-size: 16px; max-width: 92ch; margin-top: 10px; }
+.metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 18px; }
+.metric { background: var(--panel); border: 1px solid var(--line); border-top: 3px solid var(--signal); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 3px; }
+.metric span { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+.metric b { font-family: var(--font-num); font-size: 30px; font-weight: 650; line-height: 1.1; }
+.metric small { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.formula-strip { margin-top: 12px; font-family: var(--font-num); font-size: 13px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 11px 14px; }
+.badge.verdict-farm { color: #04211d; background: var(--signal); border-color: var(--signal); font-weight: 700; }
+.badge.verdict-watch { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 60%, var(--line)); font-weight: 650; }
+.badge.verdict-skip { color: var(--faint); }
+.rankcell b { color: var(--ink); font-size: 16px; }
+@media (max-width: 920px) { .metrics { grid-template-columns: 1fr 1fr; } .cover h1 { font-size: 34px; } }
+.shell { padding-top: 18px; }
+.cover { padding-top: 20px; }
+.cover h1 { font-size: 42px; }
+.metric { padding: 12px 14px; }
+.metric b { font-size: 27px; }
+.controls { padding: 12px 0 8px; margin-top: 12px; }
+th, td { padding: 8px 12px; }
+.range { white-space: nowrap; }
+.bar { width: 84px; }

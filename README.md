@@ -1,60 +1,41 @@
-# Token Launch Radar — peer-calibrated implied value
+# Token Launch Radar v3 — size-curve value x fitted launch odds
 
 Entry for make.fun bounty `token-radar-01` ("Build the best token launch
-radar"). Version 2: the v1 model (peer-calibrated implied value, 198 rows)
-plus held-out validation, launch odds, value ranges, farm plans priced in
-$/hour, and a data-integrity strip.
+radar"). Version 3: evidence-first cover, Huber size-curve value model,
+fitted logistic launch odds, bootstrap rank ranges and costed farm
+verdicts. Every number is computed from the sealed snapshot at build
+time; nothing is asserted.
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/Baekdegil/token-radar-01-entry/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/Baekdegil/token-radar-01-entry/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-A dashboard and ranked board of pre-token protocols from the sealed
-DefiLlama snapshot (as of 2026-11-14). The board covers every protocol on
-the snapshot watchlist (40 of 40) plus the strongest early protocols below
-the $50M floor: 198 rows in all, each with a seven-step farm plan.
+**758 protocols accounted, 198 ranked** (40/40 watchlist + 158 early
+below the $50M floor), from the sealed DefiLlama snapshot as of
+2026-11-14. 416 protocols already record a token and are set aside;
+342 record none.
 
-Implied value is measured from the snapshot itself, never asserted:
+- **Value if launched.** `log10(value) = 2.81 + 0.55 x log10(TVL) +
+  category offset`, a Huber-robust size curve fitted on the 128
+  tokenised peers, plus each category's median peer residual shrunk
+  (K=10) and capped at +/-0.35 dex, bounded growth-vs-field and
+  maturity terms. Held out: walk-forward median error **x1.48** better
+  than a flat median multiple (MAE x1.14), 5-fold median x1.33.
+- **Launch odds.** Ridge logistic model fitted on all 758 protocols
+  (category record, size, age, age-missing, 7d change, chain count).
+  Held out 5-fold: **AUC 0.749, Brier 0.202** vs 0.248 base rate.
+  Expected value = value x odds.
+- **Uncertainty shown.** Every row carries a residual-quartile value
+  range and a bootstrap rank range (p10-p90, 240 peer resamples
+  refitting curve and offsets).
+- **Costed farm verdicts.** 27 FARM / 121 WATCH / 50 SKIP by stated
+  thresholds (FARM: odds >= 30%, EV >= $5M, cost <= $12/h). Cost is
+  gas over the plan's 7 steps at chain midpoints plus a 4%/yr T-bill
+  hurdle on capital, per active hour; capital and hold days beside it.
 
-- **Peer multiple.** Each category's median market-cap-over-TVL among its
-  tokenised peers (128 peers), shrunk toward the global median (0.2138x)
-  with weight 5 and clamped to [0.03, 1.20], so a category with one peer
-  cannot set an extreme price. The dashboard prints the full calibration
-  table with peer counts.
-- **Relative growth.** Seven-day TVL change scored against the field
-  median (-8.23% in the snapshot week), clamped to [-40, +60] points.
-- **Maturity.** Time run with no token on record, capped at four years;
-  unknown ages use 365 days and are flagged.
-
-What v2 adds over v1:
-
-- **Held-out validation.** The model is fitted and tested on the
-  snapshot's tokenised peers, which the board never ranks: walk-forward
-  (fit the older half and oldest 70% by listing date, predict the newer
-  rest) and leave-one-out over all 128 peers. The dashboard shows the
-  numbers: leave-one-out factor 0.97x, Spearman 0.38 vs 0.44 for TVL
-  alone — the terms do not beat the flat median outside noise, because
-  peer ratios are too dispersed for any multiple to predict one token.
-  The terms are kept bounded so they adjust, never dominate, the TVL
-  order. Nothing here is claimed that the test does not support.
-- **Launch odds.** Each category's share of protocols that record a
-  token, shrunk toward the field rate (55%), with a Wilson 95% range.
-  Risk Curators: 18% (6%-27%). Lending: 77% (68%-86%). A record of
-  what happened to similar protocols, not a prediction of timing.
-- **Value ranges.** Every implied value carries the range from its
-  category's peer quartiles (global quartiles when a category has
-  fewer than 3 peers), shrunk the same way as the multiple.
-- **Expected value.** Implied value x launch odds, sortable in the
-  board and shown in every detail view.
-- **Farm plans priced in $/hour.** Gas summed over the plan's steps at
-  each chain's midpoint, over the active minutes; capital and hold days
-  shown beside the $/h, never inside it.
-- **Integrity strip.** Snapshot date and source, protocol counts,
-  watchlist coverage, and the checks the build verified, on every view.
-
-Live-token protocols are set aside in their own view with their market
-caps shown. The page recomputes every row's implied value from the
-snapshot figures with the same arithmetic that writes `board.json`.
+Live-token protocols sit in their own tab with market caps. The page
+recomputes every row from the snapshot figures with the same arithmetic
+that writes `board.json`, and renders with no network.
 
 Run it (Node 22, standard library only):
 
