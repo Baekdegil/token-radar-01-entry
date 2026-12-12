@@ -1,7 +1,7 @@
-// Token launch radar entry program (Node 22, standard library only).
+// Token launch radar v4 entry program (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// scores every pre-token protocol with the size-curve model in
+// scores every pre-token protocol with the shrunk size-curve model in
 // lib/model.ts, writes the ranked board to /output/board.json and the
 // dashboard data to /output/data.js, copies dashboard/ and screenshots/ to
 // /output, and writes /output/dossier.json with the vendored make.fun

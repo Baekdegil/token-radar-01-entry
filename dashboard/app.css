@@ -175,6 +175,11 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--signal) 10
 .steps b { display: block; font-weight: 550; }
 .cost { color: var(--muted); font-size: 12px; font-family: var(--font-num); }
 .foot { margin-top: 18px; color: var(--faint); font-size: 12px; font-family: var(--font-num); overflow-wrap: anywhere; }
+.cover h1 { font-size: 30px; }
+.cover-sub { font-size: 13.5px; }
+.metric b { font-size: 22px; }
+.shortlist { padding: 7px 10px; }
+.pick { font-size: 11.5px; padding: 3px 9px; }
 @media (max-width: 920px) {
   .shell { padding: 16px; }
   .lede { grid-template-columns: 1fr; gap: 16px; }
@@ -210,3 +215,39 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--signal) 10
 th, td { padding: 8px 12px; }
 .range { white-space: nowrap; }
 .bar { width: 84px; }
+
+/* v4: compact cover so the board itself fills the first screen, a FARM
+   shortlist strip, and a two-column detail view where the equation, the
+   cost and every farm step are visible together. */
+.shell { padding-top: 14px; }
+.top { padding-bottom: 10px; }
+.cover { padding: 14px 0 2px; }
+.cover h1 { font-size: 30px; }
+.cover-sub { font-size: 13.5px; margin-top: 6px; max-width: 110ch; }
+.metrics { margin-top: 12px; gap: 8px; }
+.metric { padding: 10px 12px; }
+.metric b { font-size: 22px; }
+.metric small { font-size: 11.5px; }
+.shortlist {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+  margin-top: 10px; padding: 7px 10px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.pick {
+  font-family: var(--font-num); font-size: 11.5px; color: var(--ink);
+  border: 1px solid color-mix(in srgb, var(--signal) 45%, var(--line));
+  background: var(--panel-2); border-radius: 999px; padding: 3px 9px; text-align: left;
+}
+.pick:hover { border-color: var(--signal); color: var(--signal); }
+.formula-strip { margin-top: 10px; padding: 8px 12px; font-size: 12.5px; }
+.controls { padding: 10px 0 8px; margin-top: 10px; }
+th, td { padding: 7px 12px; }
+.detail { width: min(1120px, 96vw); padding: 20px 24px; }
+.detail-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 28px; }
+.detail-col { min-width: 0; }
+.detail-col .detail-section:first-child { margin-top: 14px; }
+.steps { gap: 9px; font-size: 13.5px; }
+@media (max-width: 920px) {
+  .detail-grid { grid-template-columns: 1fr; }
+  .cover h1 { font-size: 28px; }
+}
